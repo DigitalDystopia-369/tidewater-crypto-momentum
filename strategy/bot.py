@@ -64,8 +64,15 @@ def log(msg: str, **extra: Any) -> None:
 def load_state() -> dict[str, Any]:
     if STATE_FILE.exists():
         with open(STATE_FILE, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    return {"seq": 0, "entry_price": {}, "directions": {}, "tranches": {}, "last_cycle": None}
+            state = json.load(fh)
+        state.setdefault("seq", 0)
+        state.setdefault("entry_price", {})
+        state.setdefault("directions", {})
+        state.setdefault("tranches", {})
+        state.setdefault("last_cycle", None)
+        state.setdefault("peak_equity", 0.0)
+        return state
+    return {"seq": 0, "entry_price": {}, "directions": {}, "tranches": {}, "last_cycle": None, "peak_equity": 0.0}
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -73,6 +80,13 @@ def save_state(state: dict[str, Any]) -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=2)
     os.replace(tmp, STATE_FILE)
+
+
+def update_peak_equity(state: dict[str, Any], equity: float) -> float:
+    """Track the running equity high-water mark used by the drawdown stop."""
+    peak = max(float(state.get("peak_equity") or 0.0), equity)
+    state["peak_equity"] = peak
+    return peak
 
 
 class Api:
@@ -130,7 +144,7 @@ def fetch_hourly_closes(coins: list[str], hours: int = 24 * 30) -> dict[str, lis
                                          headers={"Content-Type": "application/json", "User-Agent": "tidewater-crypto-momentum/1.0"})
             with urllib.request.urlopen(req, timeout=20) as resp:
                 candles = json.loads(resp.read().decode("utf-8", "replace"))
-            closes = [float(c["c"]) for c in candles if c.get("c") is not None]
+            closes = [float(c["c"]) for c in candles if isinstance(c, dict) and c.get("c") is not None]
             closes = [c for c in closes if math.isfinite(c) and c > 0]
             if closes:
                 out[coin] = closes
@@ -139,10 +153,21 @@ def fetch_hourly_closes(coins: list[str], hours: int = 24 * 30) -> dict[str, lis
     return out
 
 
+def open_gross(positions: dict[str, dict[str, Any]]) -> float:
+    """Current gross notional of all open positions, marked at market."""
+    gross = 0.0
+    for pos in positions.values():
+        qty = float(pos.get("qty") or 0.0)
+        mark = float(pos.get("mark_price") or 0.0)
+        if abs(qty) > 0 and mark > 0:
+            gross += abs(qty) * mark
+    return gross
+
+
 def decide(positions: dict[str, dict[str, Any]], closes: dict[str, list[float]], equity: float,
             entry_price: dict[str, float], directions: dict[str, int] | None = None,
             pending_symbols: set[str] | None = None, tranches: dict[str, int] | None = None,
-            now_ts: float | None = None) -> list[dict[str, Any]]:
+            now_ts: float | None = None, allow_entries: bool = True) -> list[dict[str, Any]]:
     """Pure decision function returning a list of intents.
 
     positions: predicted.gg positions keyed by symbol (qty signed: positive = long).
@@ -151,6 +176,8 @@ def decide(positions: dict[str, dict[str, Any]], closes: dict[str, list[float]],
     pending_symbols: symbols with an accepted but not yet filled order.
     tranches: how many entry tranches were already sent per symbol; a held coin
     gets a second tranche once its first tranche has aged TRANCHE_INTERVAL_SEC.
+    allow_entries: False when the portfolio drawdown stop is active: exits still
+    run, but no new tranche or new position is opened.
     """
     directions = directions or {}
     pending_symbols = pending_symbols or set()
@@ -158,12 +185,7 @@ def decide(positions: dict[str, dict[str, Any]], closes: dict[str, list[float]],
     if now_ts is None:
         now_ts = time.time()
     intents: list[dict[str, Any]] = []
-    current_gross = 0.0
-    for sym, pos in positions.items():
-        qty = float(pos.get("qty") or 0.0)
-        mark = float(pos.get("mark_price") or 0.0)
-        if abs(qty) > 0 and mark > 0:
-            current_gross += abs(qty) * mark
+    current_gross = open_gross(positions)
 
     # 1) exits: stop-loss / take-profit / momentum flip
     for sym, pos in positions.items():
@@ -184,6 +206,8 @@ def decide(positions: dict[str, dict[str, Any]], closes: dict[str, list[float]],
             intents.append({"action": "sell" if qty > 0 else "buy", "symbol": sym, "qty": abs(qty),
                              "why": reason, "close": True, "position_effect": "close"})
             current_gross -= abs(qty) * last
+    if not allow_entries:
+        return intents
 
     # 2) score every coin once
     held = {sym for sym, pos in positions.items() if abs(float(pos.get("qty") or 0.0)) > 0}
@@ -199,7 +223,7 @@ def decide(positions: dict[str, dict[str, Any]], closes: dict[str, list[float]],
 
     # 3) second tranche for a held coin whose trend has persisted
     for sym in sorted(held - closing):
-        if pending_symbols and sym in pending_symbols:
+        if sym in pending_symbols:
             continue
         placed = int(tranches.get(sym, 1))
         if placed != 1:
@@ -242,61 +266,79 @@ def decide(positions: dict[str, dict[str, Any]], closes: dict[str, list[float]],
     return intents
 
 
-def run_once(api: Api, state: dict[str, Any], commit8: str, symbols: list[str],
-              dry_run: bool = False) -> dict[str, Any]:
-    acct = api.get_account()
-    equity = float(acct.get("equity") or 0.0)
-    if not math.isfinite(equity) or equity <= 0:
-        log("account_error", account=acct)
-        return {"ok": False}
-    positions = {p["symbol"]: p for p in api.get_positions() if p.get("symbol")}
-    coins = [s.split("-PERP.")[0] for s in symbols]
-    closes = fetch_hourly_closes(coins)
+def reconcile_positions(positions: dict[str, dict[str, Any]], state: dict[str, Any]) -> None:
+    """Sync the persisted entry price / direction / tranche count with the venue."""
     entry_price = state.setdefault("entry_price", {})
     directions = state.setdefault("directions", {})
     tranches = state.setdefault("tranches", {})
-    for sym in list(positions):
-        qty = float(positions[sym].get("qty") or 0.0)
+    for sym, pos in positions.items():
+        qty = float(pos.get("qty") or 0.0)
         if abs(qty) > 0:
-            avg_cost = float(positions[sym].get("avg_cost") or 0.0)
+            avg_cost = float(pos.get("avg_cost") or 0.0)
             if avg_cost > 0.0:
                 entry_price[sym] = avg_cost  # actual average fill price from predicted.gg
             if sym not in directions:
-                entry_price[sym] = entry_price.get(sym) or float(positions[sym].get("avg_cost") or positions[sym].get("mark_price") or 0.0)
+                entry_price[sym] = entry_price.get(sym) or avg_cost or float(pos.get("mark_price") or 0.0)
                 directions[sym] = 1 if qty > 0 else -1
             tranches.setdefault(sym, 1)
             entry_price.setdefault(sym + ":at", time.time())
+    for sym in list(entry_price):
+        base = sym.rsplit(":at", 1)[0]
+        if base not in positions or abs(float(positions[base].get("qty") or 0.0)) <= 0:
+            entry_price.pop(sym, None)
+            if base == sym:
+                directions.pop(sym, None)
+                tranches.pop(sym, None)
 
-    open_orders = api.get_orders()
-    pending_symbols = {o.get("symbol") for o in open_orders
-                         if o.get("symbol") and str(o.get("client_order_id", "")).startswith("mf1.") and ":" not in str(o.get("client_order_id", ""))}
 
-    intents = decide(positions, closes, equity, entry_price, directions, pending_symbols, tranches, now_ts=time.time())
+def pending_of(open_orders: list[dict[str, Any]]) -> set[str]:
+    """Symbols that already have a live race order (tag mf1.<commit8>.<n>)."""
+    out: set[str] = set()
+    for o in open_orders:
+        sym = o.get("symbol")
+        cid = str(o.get("client_order_id", ""))
+        if sym and cid.startswith("mf1.") and ":" not in cid:
+            out.add(sym)
+    return out
+
+
+def build_order(intent: dict[str, Any], commit8: str, seq: int) -> dict[str, Any]:
+    order: dict[str, Any] = {
+        "client_order_id": f"mf1.{commit8}.{seq}",
+        "symbol": intent["symbol"],
+        "asset_class": ASSET_CLASS,
+        "side": intent["action"],
+        "type": "market",
+        "time_in_force": TIME_IN_FORCE,
+    }
+    if intent.get("position_effect"):
+        order["position_effect"] = intent["position_effect"]
+    if intent.get("close"):
+        order["qty"] = f"{intent['qty']:.8f}".rstrip("0").rstrip(".")
+    else:
+        order["notional"] = f"{intent['notional']:.2f}"
+    return order
+
+
+def execute(api: Api, state: dict[str, Any], intents: list[dict[str, Any]], closes: dict[str, list[float]],
+             commit8: str, dry_run: bool = False) -> list[dict[str, Any]]:
+    """Place each intent as a tagged order and persist state after every accepted one."""
+    entry_price = state.setdefault("entry_price", {})
+    directions = state.setdefault("directions", {})
+    tranches = state.setdefault("tranches", {})
     results: list[dict[str, Any]] = []
     for intent in intents:
-        state["seq"] = int(state.get("seq", 0)) + 1
-        cid = f"mf1.{commit8}.{state['seq']}"
-        order: dict[str, Any] = {
-            "client_order_id": cid,
-            "symbol": intent["symbol"],
-            "asset_class": ASSET_CLASS,
-            "side": intent["action"],
-            "type": "market",
-            "time_in_force": TIME_IN_FORCE,
-        }
-        if intent.get("position_effect"):
-            order["position_effect"] = intent["position_effect"]
-        if intent.get("close"):
-            order["qty"] = f"{intent['qty']:.8f}".rstrip("0").rstrip(".")
-        else:
-            order["notional"] = f"{intent['notional']:.2f}"
+        seq = int(state.get("seq", 0)) + 1
+        order = build_order(intent, commit8, seq)
         if dry_run:
             results.append({"dry_run": True, "order": order, "why": intent.get("why")})
             continue
+        state["seq"] = seq
         status, resp = api.place(order)
         ok = status in (200, 201, 202)
-        rec = {"http": status, "ok": ok, "client_order_id": cid, "symbol": intent["symbol"], "side": order["side"],
-               "why": intent.get("why"), "order_id": (resp.get("order") or {}).get("id") if isinstance(resp, dict) else None,
+        rec = {"http": status, "ok": ok, "client_order_id": order["client_order_id"], "symbol": intent["symbol"],
+               "side": order["side"], "why": intent.get("why"),
+               "order_id": (resp.get("order") or {}).get("id") if isinstance(resp, dict) else None,
                "status": (resp.get("order") or {}).get("status") if isinstance(resp, dict) else None}
         if not ok:
             rec["error"] = json.dumps(resp, ensure_ascii=False)[:500]
@@ -313,16 +355,39 @@ def run_once(api: Api, state: dict[str, Any], commit8: str, symbols: list[str],
         results.append(rec)
         if not dry_run:
             save_state(state)
+    return results
+
+
+def run_once(api: Api, state: dict[str, Any], commit8: str, symbols: list[str],
+              dry_run: bool = False) -> dict[str, Any]:
+    acct = api.get_account()
+    equity = float(acct.get("equity") or 0.0)
+    if not math.isfinite(equity) or equity <= 0:
+        log("account_error", account=acct)
+        return {"ok": False}
+    positions = {p["symbol"]: p for p in api.get_positions() if p.get("symbol")}
+    coins = [s.split("-PERP.")[0] for s in symbols]
+    closes = fetch_hourly_closes(coins)
+    reconcile_positions(positions, state)
+    pending_symbols = pending_of(api.get_orders())
+    peak = update_peak_equity(state, equity)
+    allow_entries = risk.entries_allowed(equity, peak)
+    if not allow_entries:
+        log("drawdown_stop", equity=equity, peak_equity=peak, drawdown=round(risk.portfolio_drawdown(equity, peak), 6))
+    intents = decide(positions, closes, equity, state["entry_price"], state["directions"],
+                      pending_symbols, state["tranches"], now_ts=time.time(), allow_entries=allow_entries)
+    results = execute(api, state, intents, closes, commit8, dry_run=dry_run)
     for sym, pos in positions.items():
         if abs(float(pos.get("qty") or 0.0)) <= 0:
-            entry_price.pop(sym, None)
-            entry_price.pop(sym + ":at", None)
-            directions.pop(sym, None)
-            tranches.pop(sym, None)
+            state["entry_price"].pop(sym, None)
+            state["entry_price"].pop(sym + ":at", None)
+            state["directions"].pop(sym, None)
+            state["tranches"].pop(sym, None)
     state["last_cycle"] = now_iso()
     if not dry_run:
         save_state(state)
-    log("cycle_done", equity=equity, positions=list(positions), intents=len(intents), executed=len([r for r in results if r.get('ok')]))
+    log("cycle_done", equity=equity, positions=sorted(positions), intents=len(intents),
+        executed=len([r for r in results if r.get("ok")]))
     return {"ok": True, "equity": equity, "results": results, "intents": intents}
 
 

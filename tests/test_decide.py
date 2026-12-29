@@ -95,6 +95,72 @@ class TestDecide(unittest.TestCase):
                              {"BTC-PERP.HYPERLIQUID": 2}, now_ts=1_000_000.0 + 10_000_000)
         self.assertEqual(intents, [])
 
+    def test_entries_disallowed_still_exits(self):
+        positions = {
+            "BTC-PERP.HYPERLIQUID": {"symbol": "BTC-PERP.HYPERLIQUID", "qty": "0.01", "mark_price": "90"},
+            "ETH-PERP.HYPERLIQUID": {"symbol": "ETH-PERP.HYPERLIQUID", "qty": "0.01", "mark_price": "100"},
+        }
+        falling = [100.0] * 119 + [90.0]
+        ent = {"BTC-PERP.HYPERLIQUID": 100.0, "ETH-PERP.HYPERLIQUID": UP[-1]}
+        dirs = {"BTC-PERP.HYPERLIQUID": 1, "ETH-PERP.HYPERLIQUID": 1}
+        intents = bot.decide(positions, {"BTC": falling, "ETH": UP, "SOL": UP}, 100_000.0, ent, dirs,
+                              None, {"BTC-PERP.HYPERLIQUID": 2, "ETH-PERP.HYPERLIQUID": 2}, allow_entries=False)
+        self.assertEqual([i["symbol"] for i in intents], ["BTC-PERP.HYPERLIQUID"])
+        self.assertTrue(intents[0].get("close"))
+
+    def test_open_gross_sums_absolute_notional(self):
+        positions = {
+            "A": {"qty": "2", "mark_price": "100"},
+            "B": {"qty": "-3", "mark_price": "50"},
+            "C": {"qty": "0", "mark_price": "1000"},
+        }
+        self.assertAlmostEqual(bot.open_gross(positions), 350.0)
+
+
+class TestOrdersAndState(unittest.TestCase):
+    def test_build_order_is_tagged_market_order(self):
+        order = bot.build_order({"action": "sell", "symbol": "XRP-PERP.HYPERLIQUID", "notional": 1234.5,
+                                  "position_effect": "open"}, "1a2b3c4d", 7)
+        self.assertEqual(order["client_order_id"], "mf1.1a2b3c4d.7")
+        self.assertEqual(order["asset_class"], "crypto")
+        self.assertEqual(order["type"], "market")
+        self.assertEqual(order["side"], "sell")
+        self.assertEqual(order["notional"], "1234.50")
+        self.assertEqual(order["position_effect"], "open")
+        self.assertNotIn("qty", order)
+
+    def test_build_close_order_uses_qty(self):
+        order = bot.build_order({"action": "buy", "symbol": "ETH-PERP.HYPERLIQUID", "qty": 0.5,
+                                  "position_effect": "close", "close": True}, "1a2b3c4d", 8)
+        self.assertEqual(order["qty"], "0.5")
+        self.assertEqual(order["position_effect"], "close")
+        self.assertNotIn("notional", order)
+
+    def test_pending_of_only_counts_race_tags(self):
+        open_orders = [
+            {"symbol": "BTC-PERP.HYPERLIQUID", "client_order_id": "mf1.1a2b3c4d.1"},
+            {"symbol": "ETH-PERP.HYPERLIQUID", "client_order_id": "mf1:bindnonce"},
+            {"symbol": "SOL-PERP.HYPERLIQUID", "client_order_id": ""},
+        ]
+        self.assertEqual(bot.pending_of(open_orders), {"BTC-PERP.HYPERLIQUID"})
+
+    def test_reconcile_uses_venue_average_cost_and_clears_closed(self):
+        state = {"entry_price": {"XRP-PERP.HYPERLIQUID:at": 123.0, "OLD-PERP.HYPERLIQUID": 5.0},
+                 "directions": {"OLD-PERP.HYPERLIQUID": 1}, "tranches": {"OLD-PERP.HYPERLIQUID": 2}}
+        positions = {"XRP-PERP.HYPERLIQUID": {"symbol": "XRP-PERP.HYPERLIQUID", "qty": "-10", "avg_cost": "0.76",
+                                               "mark_price": "0.75"}}
+        bot.reconcile_positions(positions, state)
+        self.assertEqual(state["entry_price"]["XRP-PERP.HYPERLIQUID"], 0.76)
+        self.assertEqual(state["directions"]["XRP-PERP.HYPERLIQUID"], -1)
+        self.assertEqual(state["tranches"]["XRP-PERP.HYPERLIQUID"], 1)
+        self.assertNotIn("OLD-PERP.HYPERLIQUID", state["directions"])
+
+    def test_update_peak_equity_only_rises(self):
+        state = {"peak_equity": 0.0}
+        self.assertEqual(bot.update_peak_equity(state, 100.0), 100.0)
+        self.assertEqual(bot.update_peak_equity(state, 90.0), 100.0)
+        self.assertEqual(bot.update_peak_equity(state, 120.0), 120.0)
+
 
 if __name__ == "__main__":
     unittest.main()

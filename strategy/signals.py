@@ -23,20 +23,26 @@ HOURS_PER_YEAR = 24 * 365
 def log_returns(closes: list[float]) -> list[float]:
     """Consecutive log returns; empty when fewer than two closes are given."""
     out: list[float] = []
-    for i in range(1, len(closes)):
-        if closes[i - 1] > 0.0 and closes[i] > 0.0:
-            out.append(math.log(closes[i] / closes[i - 1]))
+    for prev, cur in zip(closes, closes[1:]):
+        if prev > 0.0 and cur > 0.0 and math.isfinite(prev) and math.isfinite(cur):
+            out.append(math.log(cur / prev))
     return out
 
 
 def volatility(closes: list[float], window: int = 72) -> float | None:
-    """Annualised volatility of the last ``window`` hourly log returns."""
+    """Annualised volatility of the last ``window`` hourly log returns.
+
+    Returns None when there are too few observations to estimate it: at
+    least half the window (and never fewer than ten returns) is required.
+    """
+    if window < 2:
+        return None
     rets = log_returns(closes[-(window + 1):])
     if len(rets) < max(10, window // 2):
         return None
-    mean = sum(rets) / len(rets)
-    var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
-    return math.sqrt(var) * math.sqrt(HOURS_PER_YEAR)
+    mean = math.fsum(rets) / len(rets)
+    var = math.fsum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+    return math.sqrt(max(var, 0.0)) * math.sqrt(HOURS_PER_YEAR)
 
 
 def ema(values: list[float], span: int) -> float | None:
@@ -44,9 +50,9 @@ def ema(values: list[float], span: int) -> float | None:
     if not values or span <= 0:
         return None
     alpha = 2.0 / (span + 1.0)
-    out = values[0]
+    out = float(values[0])
     for v in values[1:]:
-        out = alpha * v + (1.0 - alpha) * out
+        out = alpha * float(v) + (1.0 - alpha) * out
     return out
 
 
@@ -54,11 +60,11 @@ def momentum_score(closes: list[float], lookback: int = 72, vol_window: int = 72
     """Risk-adjusted momentum over ``lookback`` hours: total log return divided
     by the annualised volatility (floored at 0.20 so a quiet coin cannot get an
     unbounded score).  Positive = uptrend, negative = downtrend, 0 = no data."""
-    if len(closes) < lookback + 1:
+    if lookback < 1 or len(closes) < lookback + 1:
         return 0.0
     start = closes[-(lookback + 1)]
     end = closes[-1]
-    if start <= 0.0 or end <= 0.0:
+    if start <= 0.0 or end <= 0.0 or not math.isfinite(start) or not math.isfinite(end):
         return 0.0
     total = math.log(end / start)
     vol = volatility(closes, vol_window)
@@ -89,7 +95,11 @@ def max_drawdown(closes: list[float]) -> float:
 
 
 def drawdown_guard(closes: list[float], soft: float = 0.06, hard: float = 0.25) -> float:
-    """Multiplier in [0, 1] that fades exposure as drawdown deepens."""
+    """Multiplier in [0, 1] that fades exposure as drawdown deepens.
+
+    Full exposure while drawdown is at or below ``soft``; it falls linearly
+    to zero at ``hard`` and stays at zero beyond it.
+    """
     dd = max_drawdown(closes)
     if dd <= soft:
         return 1.0
@@ -122,6 +132,8 @@ def tranche_notional(target: float, placed: int, first_share: float = 0.5) -> fl
     ``placed`` is how many tranches for this symbol were already sent:
     0 -> first_share of the target, 1 -> the remainder, 2+ -> 0.
     """
+    if target <= 0.0:
+        return 0.0
     if placed <= 0:
         return target * first_share
     if placed == 1:
