@@ -1,65 +1,66 @@
-"""Risk controls for the Tidewater Crypto Momentum desk.
+"""Risk limits for the Tidewater Crypto Momentum desk (predicted-crypto-week-02).
 
-All functions are pure and unit-tested offline.  The constants are the
-portfolio's hard guard rails: they keep gross exposure far below the venue's
-margin so that no single adverse move can liquidate a position (a single
-liquidation scores the entry at the -100 floor).
+Pure, offline-testable functions plus the desk's hard limits.  The limits sit
+well inside predicted.gg's margin rules: at most 60% of equity in gross
+notional, at most 15% in one coin and at most five coins at once, so a single
+adverse move cannot liquidate a position (a liquidation pins MPPM at -100).
 """
 
 from __future__ import annotations
 
-MAX_GROSS_EXPOSURE = 0.60     # keep well inside the venue's margin: never more than 60% of equity
-MAX_SINGLE_WEIGHT = 0.15      # at most 15% of equity notional in one coin
-MAX_NAMES = 5                  # at most five coins at once
-MIN_ORDER_NOTIONAL = 200.0    # skip dust orders (they only add fee/funding noise)
-STOP_LOSS_PCT = 0.04          # exit a 4% adverse move from entry
-TAKE_PROFIT_PCT = 0.10        # take profit after a 10% favourable move
-TREND_THRESHOLD = 0.03        # minimum |risk-adjusted momentum| to take a position
-MAX_DRAWDOWN_STOP = 0.12      # portfolio-level halt of new entries at 12% peak-to-trough
+GROSS_CAP = 0.60          # never more than 60% of equity in gross notional
+NAME_CAP = 0.15           # never more than 15% of equity in one coin
+MAX_OPEN_NAMES = 5        # never more than five coins at once
+MIN_TICKET = 200.0        # skip dust orders: they only add fees and funding noise
+HARD_STOP = 0.04          # close a position after a 4% adverse move from entry
+PROFIT_TARGET = 0.10      # close a position after a 10% favourable move
+ENTRY_MIN_SCORE = 0.03    # minimum |risk-adjusted momentum| for a new position
+EQUITY_STOP_DD = 0.12     # stop opening new positions at 12% peak-to-trough drawdown
 
 
-def allowed_notional(equity: float, current_gross: float, price: float,
-                       max_weight: float = MAX_SINGLE_WEIGHT) -> float:
-    """How much new notional may be opened right now (>= 0).
+def room_for_new_risk(equity: float, open_gross: float, price: float,
+                        name_cap: float = NAME_CAP) -> float:
+    """Dollar notional that may be opened right now (never negative).
 
     The smaller of the remaining gross headroom and the single-name cap.
-    A non-positive equity or price allows nothing.
+    Non-positive equity or price allows nothing.
     """
     if equity <= 0.0 or price <= 0.0:
         return 0.0
-    headroom = equity * MAX_GROSS_EXPOSURE - current_gross
-    per_name = equity * max_weight
-    return max(0.0, min(headroom, per_name))
+    headroom = equity * GROSS_CAP - open_gross
+    single = equity * name_cap
+    return max(0.0, min(headroom, single))
 
 
-def should_exit(direction: int, entry_price: float, last_price: float,
-                  stop_pct: float = STOP_LOSS_PCT, profit_pct: float = TAKE_PROFIT_PCT) -> str | None:
-    """Return a reason string when an open position should be closed.
+def exit_reason(direction: int, entry_price: float, last_price: float,
+                  stop: float = HARD_STOP, target: float = PROFIT_TARGET) -> str | None:
+    """``"stop_loss"`` / ``"take_profit"`` / ``None`` for an open position.
 
-    ``direction`` is +1 for a long position and -1 for a short; the move is
-    measured in the position's favour, so a short profits when price falls.
+    ``direction`` is +1 for long and -1 for short; the move is measured in
+    the position's favour, so a short profits when the price falls.
     """
     if direction == 0 or entry_price <= 0.0 or last_price <= 0.0:
         return None
     move = (last_price / entry_price - 1.0) * direction
-    if move <= -stop_pct:
+    if move <= -stop:
         return "stop_loss"
-    if move >= profit_pct:
+    if move >= target:
         return "take_profit"
     return None
 
 
-def clamp_weight(weight: float) -> float:
-    return max(0.0, min(MAX_SINGLE_WEIGHT, weight))
+def cap_weight(weight: float) -> float:
+    """Clamp a single-name weight into [0, NAME_CAP]."""
+    return max(0.0, min(NAME_CAP, weight))
 
 
-def portfolio_drawdown(equity: float, peak_equity: float) -> float:
-    """Fractional drawdown from the running equity peak (0 when at a high)."""
-    if peak_equity <= 0.0 or equity <= 0.0:
+def equity_drawdown(equity: float, peak: float) -> float:
+    """Fractional fall from the running equity high-water mark (0 at a high)."""
+    if peak <= 0.0 or equity <= 0.0:
         return 0.0
-    return max(0.0, 1.0 - equity / peak_equity)
+    return max(0.0, 1.0 - equity / peak)
 
 
-def entries_allowed(equity: float, peak_equity: float) -> bool:
-    """False when the portfolio is in a deep drawdown: stop opening positions."""
-    return portfolio_drawdown(equity, peak_equity) < MAX_DRAWDOWN_STOP
+def may_open_new(equity: float, peak: float) -> bool:
+    """False while the portfolio is in a deep drawdown: no new risk is added."""
+    return equity_drawdown(equity, peak) < EQUITY_STOP_DD
