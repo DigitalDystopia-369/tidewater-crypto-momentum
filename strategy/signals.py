@@ -112,13 +112,15 @@ def drawdown_damper(closes: list[float], soft: float = 0.06, hard: float = 0.25)
 
 def size_target(score: float, vol: float | None, equity: float, price: float,
                  max_weight: float = 0.15, target_vol: float = 0.30,
-                 min_score: float = 0.05) -> float:
+                 min_score: float = 0.02) -> float:
     """Dollar notional target for one coin.
 
     Returns 0.0 for invalid inputs or a score under ``min_score``.  Otherwise
     the inverse-volatility weight ``target_vol / vol`` capped at ``max_weight``
     is applied to equity and scaled by a confidence factor in [0.5, 1.0] that
-    grows with the score.
+    grows with the score.  The default ``min_score`` is below
+    ``risk.ENTRY_MIN_SCORE`` so every coin whose direction passed the entry
+    gate can be sized; the damped strength still scales the ticket.
     """
     if price <= 0.0 or equity <= 0.0 or vol is None or vol <= 0.0:
         return 0.0
