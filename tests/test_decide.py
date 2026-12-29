@@ -76,6 +76,17 @@ class TestPlanner(unittest.TestCase):
         self.assertEqual(len(closes), 1)
         self.assertEqual(closes[0]["why"], "signal_flip")
 
+    def test_neutral_score_does_not_exit(self):
+        # A mild uptrend whose score sits inside the neutral band (direction 0)
+        # must NOT close a long: that is hysteresis, not a reversal.
+        from strategy import signals
+        neutral_up = [100.0 * (1.0002 ** i) * (1.004 if i % 2 == 0 else 0.996) for i in range(120)]
+        self.assertEqual(signals.direction_of(signals.risk_adjusted_momentum(neutral_up, bot.LOOKBACK_HOURS, bot.LOOKBACK_HOURS), risk.ENTRY_MIN_SCORE), 0)
+        positions = {BTC: {"symbol": BTC, "qty": "0.01", "mark_price": str(neutral_up[-1])}}
+        intents = bot.plan(positions, {"BTC": neutral_up}, 100_000.0, {BTC: neutral_up[-1]}, {BTC: 1})
+        closes = [i for i in intents if i["symbol"] == BTC and i.get("close")]
+        self.assertEqual(closes, [])
+
     def test_no_duplicate_entry_for_held_symbol(self):
         positions = {BTC: {"symbol": BTC, "qty": "0.01", "mark_price": str(UP[-1])}}
         intents = bot.plan(positions, {"BTC": UP}, 100_000.0, {BTC: UP[-1]}, {BTC: 1})

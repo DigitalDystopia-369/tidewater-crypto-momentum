@@ -211,7 +211,10 @@ def plan(positions: dict[str, dict[str, Any]], closes: dict[str, list[float]], e
         reason = risk.exit_reason(direction, entry, last)
         if reason is None and series:
             score = signals.risk_adjusted_momentum(series, lookback=LOOKBACK_HOURS, vol_window=LOOKBACK_HOURS)
-            if signals.direction_of(score, risk.ENTRY_MIN_SCORE) != direction:
+            # Exit only on an actual reversal (opposite sign past the threshold).
+            # A dip into the neutral band (direction 0) is hysteresis, not a flip:
+            # exiting there churns the position and pays fees for nothing.
+            if signals.direction_of(score, risk.ENTRY_MIN_SCORE) == -direction:
                 reason = "signal_flip"
         if reason:
             intents.append({"action": "sell" if qty > 0 else "buy", "symbol": sym, "qty": abs(qty),
